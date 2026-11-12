@@ -417,6 +417,18 @@ int TIJPrinter::RequestBufferCount() {
  * запись и напечатает на этикетке чужой код. Поэтому перед отправкой
  * спрашиваем занятость и ждём, пока место освободится.
  */
+/*
+ * P_Status 0x42 = буфер занял последнее место (команда принята, но место кончилось).
+ * P_Status 0x43 = буфер был полон, команда ОТКЛОНЕНА.
+ *
+ * Старая логика: ждала пока used < depth, но при буфере принтера = 1 и depth = 8
+ * условие выполнялось сразу, команда уходила, принтер возвращал 0x43 и КИЗ терялся.
+ *
+ * Новая логика:
+ * 1. Перед отправкой ждём пока RequestBufferCount() < depth (как раньше).
+ * 2. После отправки: если принтер вернул 0x43 (буфер полон) — спим и повторяем
+ *    отправку того же пакета до истечения таймаута.
+ */
 int TIJPrinter::SendLabel(long depth, long timeoutMs) {
     m_lastError.clear();
 
@@ -425,16 +437,15 @@ int TIJPrinter::SendLabel(long depth, long timeoutMs) {
         return TIJ_ERR_PARAM;
     }
 
-    if (depth > 0) {
-        const long wait = (timeoutMs > 0) ? timeoutMs : (long)TIJ_QUEUE_WAIT_MS;
-        const long deadline = NowMs() + wait;
+    const long wait     = (timeoutMs > 0) ? timeoutMs : (long)TIJ_QUEUE_WAIT_MS;
+    const long deadline = NowMs() + wait;
 
+    /* Шаг 1: ждём пока в буфере меньше depth сообщений (если depth задан). */
+    if (depth > 0) {
         for (;;) {
             const int used = RequestBufferCount();
-            if (used < 0) {
-                /* Занятость узнать не удалось, печать не блокируем. */
-                break;
-            }
+            if (used < 0)
+                break;      /* занятость неизвестна, пробуем отправить */
             if (used < depth)
                 break;
             if (NowMs() >= deadline) {
@@ -447,7 +458,28 @@ int TIJPrinter::SendLabel(long depth, long timeoutMs) {
         }
     }
 
-    return SendPackage();
+    /* Шаг 2: отправляем; при 0x43 (буфер был полон, команда отклонена) повторяем. */
+    for (;;) {
+        /* Сохраняем пакет: SendPackage очищает m_pending после вызова. */
+        const std::vector<TField> snapshot = m_pending;
+
+        int code = SendPackage();
+
+        if (code != 0x43) {
+            /* 0x00 = успех, 0x42 = принято (последнее место), ошибки — возвращаем как есть. */
+            return code;
+        }
+
+        /* Буфер был полон — восстанавливаем пакет и ждём. */
+        m_pending = snapshot;
+
+        if (NowMs() >= deadline) {
+            m_lastError = "буфер принтера полон, команда не принята за " +
+                          std::to_string(wait) + " мс";
+            return TIJ_ERR_BUSY;
+        }
+        SleepMs(TIJ_QUEUE_POLL_MS);
+    }
 }
 
 /*
