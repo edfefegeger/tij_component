@@ -15,6 +15,15 @@ static void SleepMs(long ms) {
         ::Sleep((unsigned long)ms);
 }
 
+/*
+ * Признак того, что recv вернул управление по таймауту, а не из-за обрыва.
+ * Windows: WSAETIMEDOUT 10060 или WSAEWOULDBLOCK 10035. Значение 11 (EAGAIN)
+ * нужно только стенду проверки на Linux, среди кодов Winsock его нет.
+ */
+static bool IsTimeoutError(int err) {
+    return err == 10060 || err == 10035 || err == 11;
+}
+
 /* --- Расшифровка кодов протокола --- */
 
 /* P_Status приходит в ответе подтверждением, раздел 4.2.1 протокола. */
@@ -70,7 +79,7 @@ static std::string FormatCode(const char* prefix, uint8_t code, const char* text
 
 TIJPrinter::TIJPrinter()
     : m_socket(INVALID_SOCKET), m_connected(false), m_slaveAddr(0x00),
-      m_lastCommandStatus(-1)
+      m_lastCommandStatus(-1), m_eventsDropped(0), m_rejectMode(-1)
 {
     InitWinsock();
 }
@@ -92,6 +101,7 @@ bool TIJPrinter::InitWinsock() {
 bool TIJPrinter::Connect(const std::string& ip, int port) {
     m_lastError.clear();
     m_lastCommandStatus = -1;
+    m_rejectMode = -1;
 
     Disconnect();
 
@@ -136,6 +146,7 @@ void TIJPrinter::Disconnect() {
         m_socket = INVALID_SOCKET;
     }
     m_connected = false;
+    m_rx.clear();
 }
 
 bool TIJPrinter::IsConnected() const { return m_connected; }
@@ -180,65 +191,207 @@ bool TIJPrinter::SendRaw(const std::vector<uint8_t>& data) {
     return true;
 }
 
-int TIJPrinter::ReceiveFrame(int timeoutMs, uint8_t* out, int maxLen, int* pStatus) {
-    m_lastCommandStatus = -1;
-    if (pStatus) *pStatus = 0;
+/*
+ * Достаёт из накопленных байтов один целый кадр. Принтер присылает не только
+ * ответы на команды, но и сигналы печати (AA, AB, AE), причём в любой момент,
+ * поэтому один recv мог захватить два кадра сразу или половину кадра. Кадр
+ * считается целым, когда нашлись 1B 03 и верная контрольная сумма после них.
+ */
+static bool ExtractFrame(std::vector<uint8_t>& rx, std::vector<uint8_t>& frame) {
+    for (;;) {
+        size_t junk = 0;
+        while (junk < rx.size() && rx[junk] != TIJ_ESC) ++junk;
+        if (junk) rx.erase(rx.begin(), rx.begin() + junk);
 
-    DWORD timeout = (DWORD)timeoutMs;
-    setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
+        if (rx.size() < 2)
+            return false;
+        if (rx[1] != TIJ_ACK && rx[1] != TIJ_NAK) {
+            rx.erase(rx.begin());            /* не начало кадра, ищем дальше */
+            continue;
+        }
+        if (rx.size() < 8)                   /* самый короткий кадр: 8 байт */
+            return false;
 
-    uint8_t buf[64] = {};
-    int received = recv(m_socket, (char*)buf, sizeof(buf), 0);
-    if (received <= 0) {
-        m_lastError = "нет ответа принтера за " + std::to_string(timeoutMs) +
-                      " мс, код " + std::to_string(WSAGetLastError());
-        return TIJ_ERR_NETWORK;
-    }
-    if (received >= 5 && buf[0] == TIJ_ESC) {
-        if (buf[1] == TIJ_ACK) {
-            if (pStatus) *pStatus = buf[3];
-            const int n = (received < maxLen) ? received : maxLen;
-            for (int i = 0; i < n; ++i) out[i] = buf[i];
-            return received;
+        for (size_t i = 5; i + 2 < rx.size(); ++i) {
+            if (rx[i] != TIJ_ESC || rx[i + 1] != TIJ_ETX)
+                continue;
+            uint32_t sum = 0;
+            for (size_t k = 0; k <= i + 1; ++k) sum += rx[k];
+            const uint8_t expect = (uint8_t)(0x100 - (sum & 0xFF));
+            if (rx[i + 2] == expect) {
+                frame.assign(rx.begin(), rx.begin() + i + 3);
+                rx.erase(rx.begin(), rx.begin() + i + 3);
+                return true;
+            }
         }
-        if (buf[1] == TIJ_NAK) {
-            m_lastCommandStatus = buf[3];
-            m_lastError = FormatCode("отказ принтера, C_Status", buf[3],
-                                     DescribeCommandStatus(buf[3]));
-            return TIJ_ERR_NAK;
+
+        if (rx.size() > 4096) {              /* конца нет слишком долго: это мусор */
+            rx.erase(rx.begin());
+            continue;
         }
+        return false;
     }
-    char hex[64] = {};
-    for (int i = 0; i < received && i < 8; ++i)
-        std::snprintf(hex + i * 3, 4, "%02X ", (unsigned)buf[i]);
-    m_lastError = std::string("нераспознанный ответ принтера: ") + hex;
-    return TIJ_ERR_NETWORK;
 }
 
-int TIJPrinter::ReceiveReply(int timeoutMs) {
+int TIJPrinter::ReadFrame(int timeoutMs, std::vector<uint8_t>& frame) {
+    if (timeoutMs < 0) timeoutMs = 0;
+    const long deadline = NowMs() + timeoutMs;
+
+    for (;;) {
+        if (ExtractFrame(m_rx, frame))
+            return 1;
+
+        if (m_socket == INVALID_SOCKET) {
+            m_lastError = "нет подключения к принтеру";
+            return -1;
+        }
+
+        long rem = deadline - NowMs();
+        if (rem < 1) rem = 1;                /* ноль в Winsock значит ждать бесконечно */
+        DWORD timeout = (DWORD)rem;
+        setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
+
+        uint8_t chunk[512];
+        const int n = recv(m_socket, (char*)chunk, (int)sizeof(chunk), 0);
+        if (n > 0) {
+            m_rx.insert(m_rx.end(), chunk, chunk + n);
+            continue;
+        }
+        if (n == 0) {
+            m_lastError = "принтер закрыл соединение";
+            m_connected = false;
+            return -1;
+        }
+
+        const int err = WSAGetLastError();
+        if (IsTimeoutError(err)) {
+            if (NowMs() >= deadline)
+                return 0;
+            continue;
+        }
+        m_lastError = "ошибка приёма, код " + std::to_string(err);
+        m_connected = false;
+        return -1;
+    }
+}
+
+bool TIJPrinter::StoreIfEvent(const std::vector<uint8_t>& f) {
+    if (f.size() < 8 || f[1] != TIJ_ACK)
+        return false;
+    const uint8_t cmd = f[4];
+    if (cmd != TIJ_SIG_TRIGGER && cmd != TIJ_SIG_PRINTED && cmd != TIJ_SIG_CONTENTS)
+        return false;
+
+    TPrintEvent ev;
+    ev.type   = cmd;
+    ev.status = f[3];
+    if (cmd == TIJ_SIG_CONTENTS && f.size() > 8)
+        ev.contents.assign((const char*)&f[5], f.size() - 8);
+
+    if (m_events.size() >= (size_t)TIJ_EVENT_QUEUE_MAX) {
+        m_events.pop_front();
+        ++m_eventsDropped;
+    }
+    m_events.push_back(ev);
+    return true;
+}
+
+int TIJPrinter::ReceiveFrame(int timeoutMs, uint8_t expectedCmd,
+                             uint8_t* out, int maxLen, int* pStatus) {
+    m_lastCommandStatus = -1;
+    if (pStatus) *pStatus = 0;
+    if (timeoutMs < 0) timeoutMs = 0;
+
+    const long deadline = NowMs() + timeoutMs;
+    std::vector<uint8_t> f;
+
+    for (;;) {
+        long rem = deadline - NowMs();
+        if (rem < 0) rem = 0;
+
+        const int r = ReadFrame((int)rem, f);
+        if (r < 0)
+            return TIJ_ERR_NETWORK;
+        if (r == 0) {
+            m_lastError = "нет ответа принтера за " + std::to_string(timeoutMs) + " мс";
+            return TIJ_ERR_NETWORK;
+        }
+
+        if (f[1] == TIJ_NAK) {
+            /* Отказ всегда относится к последней отправленной команде. */
+            m_lastCommandStatus = f[3];
+            m_lastError = FormatCode("отказ принтера, C_Status", f[3],
+                                     DescribeCommandStatus(f[3]));
+            return TIJ_ERR_NAK;
+        }
+
+        if (StoreIfEvent(f))
+            continue;                        /* сигнал печати, ждём настоящий ответ */
+        if (f[4] != expectedCmd)
+            continue;                        /* запоздавший ответ на другую команду */
+
+        if (pStatus) *pStatus = f[3];
+        const int n = ((int)f.size() < maxLen) ? (int)f.size() : maxLen;
+        for (int i = 0; i < n; ++i) out[i] = f[i];
+        return (int)f.size();
+    }
+}
+
+int TIJPrinter::ReceiveReply(uint8_t expectedCmd, int timeoutMs) {
     uint8_t buf[64] = {};
     int status = 0;
-    const int len = ReceiveFrame(timeoutMs, buf, (int)sizeof(buf), &status);
+    const int len = ReceiveFrame(timeoutMs, expectedCmd, buf, (int)sizeof(buf), &status);
     if (len < 0) return len;
     return status;
 }
 
+/* --- Сигналы печати --- */
+
+int TIJPrinter::PumpEvents(int timeoutMs) {
+    if (!m_connected)
+        return TIJ_ERR_NETWORK;
+
+    int wait = timeoutMs;
+    std::vector<uint8_t> f;
+    for (int guard = 0; guard < 100000; ++guard) {
+        const int r = ReadFrame(wait, f);
+        if (r == 0)
+            break;
+        if (r < 0)
+            return TIJ_ERR_NETWORK;
+        StoreIfEvent(f);                     /* ответы без запроса отбрасываются */
+        wait = 0;                            /* дальше берём только уже пришедшее */
+    }
+    return (int)m_events.size();
+}
+
+bool TIJPrinter::PopEvent(TPrintEvent& ev) {
+    if (m_events.empty())
+        return false;
+    ev = m_events.front();
+    m_events.pop_front();
+    return true;
+}
+
+int  TIJPrinter::EventCount() const    { return (int)m_events.size(); }
+long TIJPrinter::DroppedEvents() const { return m_eventsDropped; }
+
 int TIJPrinter::StartPrint() {
     m_lastError.clear();
     if (!m_connected) { m_lastError = "нет подключения к принтеру"; return TIJ_ERR_NETWORK; }
-    return SendRaw(BuildCommand(CMD_START_PRINT, {})) ? ReceiveReply() : TIJ_ERR_NETWORK;
+    return SendRaw(BuildCommand(CMD_START_PRINT, {})) ? ReceiveReply(CMD_START_PRINT) : TIJ_ERR_NETWORK;
 }
 
 int TIJPrinter::StopPrint() {
     m_lastError.clear();
     if (!m_connected) { m_lastError = "нет подключения к принтеру"; return TIJ_ERR_NETWORK; }
-    return SendRaw(BuildCommand(CMD_STOP_PRINT, {})) ? ReceiveReply() : TIJ_ERR_NETWORK;
+    return SendRaw(BuildCommand(CMD_STOP_PRINT, {})) ? ReceiveReply(CMD_STOP_PRINT) : TIJ_ERR_NETWORK;
 }
 
 int TIJPrinter::ClearBuffer() {
     m_lastError.clear();
     if (!m_connected) { m_lastError = "нет подключения к принтеру"; return TIJ_ERR_NETWORK; }
-    return SendRaw(BuildCommand(CMD_CLEAR_BUFFER, {})) ? ReceiveReply() : TIJ_ERR_NETWORK;
+    return SendRaw(BuildCommand(CMD_CLEAR_BUFFER, {})) ? ReceiveReply(CMD_CLEAR_BUFFER) : TIJ_ERR_NETWORK;
 }
 
 int TIJPrinter::SendField(long fieldId, const std::string& value) {
@@ -373,7 +526,7 @@ int TIJPrinter::SendFields(const std::vector<TField>& fields) {
         for (char c : val) data.push_back((uint8_t)c);
     }
 
-    return SendRaw(BuildCommand(CMD_FIELD_DATA, data)) ? ReceiveReply() : TIJ_ERR_NETWORK;
+    return SendRaw(BuildCommand(CMD_FIELD_DATA, data)) ? ReceiveReply(CMD_FIELD_DATA) : TIJ_ERR_NETWORK;
 }
 
 /* --- Очередь буфера --- */
@@ -396,7 +549,7 @@ int TIJPrinter::RequestBufferCount() {
 
     uint8_t frame[64] = {};
     int status = 0;
-    const int len = ReceiveFrame(2000, frame, (int)sizeof(frame), &status);
+    const int len = ReceiveFrame(2000, CMD_BUFFER_COUNT, frame, (int)sizeof(frame), &status);
     if (len < 0)
         return len;
 
@@ -470,6 +623,28 @@ int TIJPrinter::SendLabel(long depth, long timeoutMs) {
             return code;
         }
 
+        /*
+         * Код 43 принтер возвращает в обоих режимах (раздел 3.5.18 протокола).
+         * В режиме "Отклонить" команда выброшена, и повтор правильный. В режиме
+         * "Принимать" команда ПРИНЯТА, а вытеснен самый старый код. Повтор в
+         * этом случае отправил бы тот же КИЗ ещё раз, то есть дубль. Поэтому
+         * режим выясняем, и повторяем только при "Отклонить".
+         */
+        if (m_rejectMode < 0) {
+            const uint8_t ask[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+            uint8_t cur[6] = {};
+            if (Command35(ask, cur) >= 0 && cur[5] <= 1)
+                m_rejectMode = (cur[5] == 0x00) ? 1 : 0;
+        }
+        if (m_rejectMode != 1) {
+            m_lastError = (m_rejectMode == 0)
+                ? "режим буфера «Принимать»: код принят, но самый старый код в буфере вытеснен. "
+                  "Включите «Отклонить» (УстановитьОтказПриПереполнении)"
+                : "буфер был полон, режим переполнения неизвестен: повтор не делаем, "
+                  "чтобы не получить дубль. Включите «Отклонить»";
+            return code;
+        }
+
         /* Буфер был полон — восстанавливаем пакет и ждём. */
         m_pending = snapshot;
 
@@ -483,11 +658,17 @@ int TIJPrinter::SendLabel(long depth, long timeoutMs) {
 }
 
 /*
- * Команда 35: вывод сигналов и режим переполнения буфера. Нас интересует
- * последний байт: 00 отклонять новую команду, 01 принимать с вытеснением
- * самой старой. Остальные поля не меняем, для этого служит FF.
+ * Команда 35 (раздел 3.5.31 протокола): шесть однобайтовых значений подряд.
+ *   0 сигнал фотоэлемента (AA)      00 выкл, 01 вкл, FF не менять
+ *   1 сигнал конца печати (AB)      00 выкл, 01 вкл, FF не менять
+ *   2 сигнал содержимого (AE)       00 выкл, 01 вкл, FF не менять
+ *   3 оставлять последнее поле      00 нет,  01 да,  FF не менять
+ *   4 журнал печати                 00 выкл, 01 вкл, FF не менять
+ *   5 при переполнении буфера       00 отклонять, 01 принимать, FF не менять
+ * В ответе принтер возвращает те же шесть полей. Если все шесть отправить как
+ * FF, ничего не изменится, и ответ покажет текущие значения.
  */
-int TIJPrinter::SetRejectOnBufferFull(bool reject) {
+int TIJPrinter::Command35(const uint8_t in[6], uint8_t out[6]) {
     m_lastError.clear();
 
     if (!m_connected) {
@@ -495,15 +676,88 @@ int TIJPrinter::SetRejectOnBufferFull(bool reject) {
         return TIJ_ERR_NETWORK;
     }
 
-    std::vector<uint8_t> data;
-    data.push_back(0xFF);                    /* сигнал триггера         не менять */
-    data.push_back(0xFF);                    /* сигнал печати           не менять */
-    data.push_back(0xFF);                    /* сигнал содержимого      не менять */
-    data.push_back(0xFF);                    /* оставлять последнее поле не менять */
-    data.push_back(0xFF);                    /* журнал печати           не менять */
-    data.push_back(reject ? 0x00 : 0x01);    /* при переполнении: отклонять      */
+    if (!SendRaw(BuildCommand(CMD_TRIGGER_SIG, std::vector<uint8_t>(in, in + 6))))
+        return TIJ_ERR_NETWORK;
 
-    return SendRaw(BuildCommand(CMD_TRIGGER_SIG, data)) ? ReceiveReply() : TIJ_ERR_NETWORK;
+    uint8_t frame[64] = {};
+    int status = 0;
+    const int len = ReceiveFrame(2000, CMD_TRIGGER_SIG, frame, (int)sizeof(frame), &status);
+    if (len < 0)
+        return len;
+
+    if (out) {
+        for (int i = 0; i < 6; ++i) out[i] = 0xFF;
+        if (len >= 14)                       /* 1B 06 адрес статус 35 + 6 значений + 1B 03 сумма */
+            for (int i = 0; i < 6; ++i) out[i] = frame[5 + i];
+    }
+    return status;
+}
+
+int TIJPrinter::SetRejectOnBufferFull(bool reject) {
+    uint8_t in[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    in[5] = reject ? 0x00 : 0x01;
+
+    const int code = Command35(in, nullptr);
+    if (code == 0)
+        m_rejectMode = reject ? 1 : 0;
+    return code;
+}
+
+static bool SignalArg(int v, uint8_t* out) {
+    if (v == -1) { *out = 0xFF; return true; }
+    if (v == 0 || v == 1) { *out = (uint8_t)v; return true; }
+    return false;
+}
+
+int TIJPrinter::SetSignals(int trigger, int printed, int contents) {
+    uint8_t in[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    if (!SignalArg(trigger, &in[0]) || !SignalArg(printed, &in[1]) ||
+        !SignalArg(contents, &in[2])) {
+        m_lastError = "значения сигналов: 0 выключить, 1 включить, -1 не менять";
+        return TIJ_ERR_PARAM;
+    }
+    return Command35(in, nullptr);
+}
+
+int TIJPrinter::SetKeepLastField(int keep) {
+    uint8_t in[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    if (!SignalArg(keep, &in[3])) {
+        m_lastError = "значение: 0 не оставлять последнее поле, 1 оставлять, -1 не менять";
+        return TIJ_ERR_PARAM;
+    }
+    return Command35(in, nullptr);
+}
+
+std::string TIJPrinter::DescribeSettings() {
+    const uint8_t ask[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    uint8_t cur[6] = {};
+    const int code = Command35(ask, cur);
+    if (code < 0)
+        return std::string();
+
+    bool any = false;
+    for (int i = 0; i < 6; ++i) if (cur[i] != 0xFF) any = true;
+    if (!any) {
+        m_lastError = "принтер не вернул текущие значения настроек";
+        return std::string();
+    }
+    if (cur[5] <= 1)
+        m_rejectMode = (cur[5] == 0x00) ? 1 : 0;
+
+    auto onoff = [](uint8_t v) -> std::string {
+        if (v == 0x00) return "выкл";
+        if (v == 0x01) return "вкл";
+        char b[16]; std::snprintf(b, sizeof(b), "0x%02X", (unsigned)v);
+        return b;
+    };
+    std::string r;
+    r += "сигнал фотоэлемента AA: " + onoff(cur[0]);
+    r += "; сигнал конца печати AB: " + onoff(cur[1]);
+    r += "; сигнал содержимого AE: " + onoff(cur[2]);
+    r += "; оставлять последнее поле: " + std::string(cur[3] == 0x01 ? "да" : cur[3] == 0x00 ? "нет" : "?");
+    r += "; журнал печати: " + onoff(cur[4]);
+    r += "; при переполнении буфера: " + std::string(cur[5] == 0x00 ? "отклонять" : cur[5] == 0x01 ? "принимать" : "?");
+    return r;
 }
 
 std::string TIJPrinter::GetLastError() const { return m_lastError; }

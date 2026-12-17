@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <cstring>
+#include <cstdio>
 
 /*
  * Имена методов: [0] — латинское, [1] — локализованное.
@@ -26,12 +27,19 @@ static const wchar_t* g_MethodNames[][2] = {
     { L"SetEncoding",  L"УстановитьКодировку" },
     { L"GetBufferUsed", L"ЗанятоВБуфере"   },
     { L"SendLabel",    L"ОтправитьЭтикетку" },
-    { L"SetRejectOnBufferFull", L"УстановитьОтказПриПереполнении" }
+    { L"SetRejectOnBufferFull", L"УстановитьОтказПриПереполнении" },
+    { L"SetSignals",   L"УстановитьСигналы" },
+    { L"SetKeepLastField", L"УстановитьСохранениеПоследнего" },
+    { L"GetSettings",  L"ПолучитьНастройки" },
+    { L"PumpEvents",   L"ОбработатьСобытия" },
+    { L"GetEventCount", L"ЧислоСобытий"    },
+    { L"GetEvent",     L"ПолучитьСобытие"  }
 };
 
-static const long g_MethodParams[]    = { 2, 0, 0, 0, 0, 2, 0, 0, 2, 0, 0, 1, 1, 0, 2, 1 };
+static const long g_MethodParams[]    = { 2, 0, 0, 0, 0, 2, 0, 0, 2, 0, 0, 1, 1, 0, 2, 1, 3, 1, 0, 1, 0, 0 };
 static const bool g_MethodHasRetVal[] = { true, true, true, true, true, true, true, true,
-                                          true, true, true, true, true, true, true, true };
+                                          true, true, true, true, true, true, true, true,
+                                          true, true, true, true, true, true };
 
 CAddInNative::CAddInNative()
     : m_pConnect(nullptr), m_pMemory(nullptr), m_encoding(TIJ_ENC_UTF8)
@@ -403,6 +411,61 @@ bool ADDIN_API CAddInNative::CallAsFunc(const long lMethodNum, tVariant* pvarRet
         pvarRetValue->val_i32 = m_printer->SetRejectOnBufferFull(reject);
         pvarRetValue->vt      = VTYPE_I4;
         return true;
+    }
+    case eSetSignals: {
+        if (lSizeArray < 3)
+            return false;
+
+        pvarRetValue->val_i32 = m_printer->SetSignals((int)GetInt(&paParams[0]),
+                                                      (int)GetInt(&paParams[1]),
+                                                      (int)GetInt(&paParams[2]));
+        pvarRetValue->vt      = VTYPE_I4;
+        return true;
+    }
+    case eSetKeepLastField: {
+        if (lSizeArray < 1)
+            return false;
+
+        pvarRetValue->val_i32 = m_printer->SetKeepLastField((int)GetInt(&paParams[0]));
+        pvarRetValue->vt      = VTYPE_I4;
+        return true;
+    }
+    case eGetSettings: {
+        return SetWString(pvarRetValue, FromUtf8(m_printer->DescribeSettings()));
+    }
+    case ePumpEvents: {
+        if (lSizeArray < 1)
+            return false;
+
+        long ms = GetInt(&paParams[0]);
+        if (ms < 0) ms = 0;
+        if (ms > 60000) ms = 60000;
+
+        pvarRetValue->val_i32 = m_printer->PumpEvents((int)ms);
+        pvarRetValue->vt      = VTYPE_I4;
+        return true;
+    }
+    case eGetEventCount: {
+        pvarRetValue->val_i32 = m_printer->EventCount();
+        pvarRetValue->vt      = VTYPE_I4;
+        return true;
+    }
+    case eGetEvent: {
+        /*
+         * Строка вида "ТИП|статус|содержимое". ТИП: START (AA), END (AB), CONTENT (AE).
+         * Статус двумя шестнадцатеричными цифрами. Содержимое есть только у CONTENT
+         * и может само содержать "|", поэтому делить строку надо по первым двум.
+         * Пустая строка значит, что сигналов нет.
+         */
+        TIJPrinter::TPrintEvent ev;
+        if (!m_printer->PopEvent(ev))
+            return SetWString(pvarRetValue, std::wstring());
+
+        const char* type = (ev.type == TIJ_SIG_TRIGGER) ? "START"
+                         : (ev.type == TIJ_SIG_PRINTED) ? "END" : "CONTENT";
+        char head[32];
+        std::snprintf(head, sizeof(head), "%s|%02X|", type, (unsigned)ev.status);
+        return SetWString(pvarRetValue, FromUtf8(std::string(head) + ev.contents));
     }
     }
 

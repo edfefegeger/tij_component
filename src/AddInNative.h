@@ -88,6 +88,12 @@ private:
         eGetBufferUsed,
         eSendLabel,
         eSetRejectOnBufferFull,
+        eSetSignals,
+        eSetKeepLastField,
+        eGetSettings,
+        ePumpEvents,
+        eGetEventCount,
+        eGetEvent,
         eMethLast
     };
 };
